@@ -172,6 +172,9 @@ tools/score/probe-cache.json
 # refactors; tools/fncmp, which proves them, is the committed part)
 /tools/split/
 
+# #427: what drawing costs on Windows 7 (local-only measuring tools)
+/tools/w7bench/
+
 # Maintainer-only notes on the test machine (local, #322 phase 5)
 /docs/wiki/
 

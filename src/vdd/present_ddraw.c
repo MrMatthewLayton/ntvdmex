@@ -138,6 +138,7 @@ static UINT32 *g_PresentEffect;
 static UINT32 *g_PresentEffectScratch;
 
 static PRESENT_MEMORY_BITMAP g_SharpFinal;      /* The picture at the destination size */
+static PRESENT_MEMORY_BITMAP g_SurfaceStretch;  /* #427: PresentSurfaceStretch's picture */
 static BOOL g_IsSharpRendered;                  /* g_SharpFinal is this frame, drawn ahead of the blit */
 
 static INT PresentEffectBuffersReady(VOID)
@@ -510,6 +511,43 @@ static BOOL PresentMemoryBitmapFit(PRESENT_MEMORY_BITMAP *memory, INT width, INT
     return TRUE;
 }
 
+/* #427: A GDI STRETCH ONTO A DIRECTDRAW SURFACE'S DC. On XP the card does it, in about a millisecond.
+ * On Windows 7 it does not: on the same Quadro K4000, 320x200 to a 1680x1050 back buffer took 485 ms
+ * (runs/w7-perf-20261223), and Doom's presents averaged 1.7 s. The same stretch into
+ * a DIB section took 2.6 ms, and copying that to the back buffer 3.7 ms. So where drawing onto a
+ * surface is slow, the stretch is done in system memory and the surface only gets the copy.
+ */
+static BOOL PresentSurfaceStretch(
+    PPRESENT_DDRAW presenter,
+    HDC surfaceDc,
+    const RECT *destination,
+    const BYTE *pixels,
+    PPRESENT_SNAPSHOT_DIB dib,
+    INT sourceWidth,
+    INT sourceHeight,
+    INT stretchMode)
+{
+    INT width = destination->right - destination->left;
+    INT height = destination->bottom - destination->top;
+    BOOL isInMemory = presenter->IsSurfaceDrawSlow && PresentMemoryBitmapFit(&g_SurfaceStretch, width, height);
+    HDC dc = isInMemory ? g_SurfaceStretch.Dc : surfaceDc;
+    INT left = isInMemory ? 0 : destination->left;
+    INT top = isInMemory ? 0 : destination->top;
+
+    SetStretchBltMode(dc, stretchMode);
+
+    if (stretchMode == HALFTONE)
+        SetBrushOrgEx(dc, 0, 0, NULL);
+
+    if (StretchDIBits(dc, left, top, width, height, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib, DIB_RGB_COLORS, SRCCOPY) <= 0)
+        return FALSE;
+
+    if (!isInMemory)
+        return TRUE;
+
+    return BitBlt(surfaceDc, destination->left, destination->top, width, height, dc, 0, 0, SRCCOPY);
+}
+
 static BOOL PresentBlitIsSharp(
     INT destinationWidth,
     INT destinationHeight,
@@ -577,6 +615,7 @@ static BOOL PresentSharpRender(
  * DirectDraw back buffer's DC. Returns non-zero when something was drawn.
  */
 static INT PresentBlitPicture(
+    PPRESENT_DDRAW presenter,
     HDC dc,
     INT destinationX,
     INT destinationY,
@@ -589,6 +628,7 @@ static INT PresentBlitPicture(
     INT filter)
 {
     BOOL isSharpRendered = g_IsSharpRendered;
+    INT stretchMode;
 
     g_IsSharpRendered = FALSE;
 
@@ -603,15 +643,23 @@ static INT PresentBlitPicture(
         return BitBlt(dc, destinationX, destinationY, destinationWidth, destinationHeight, g_SharpFinal.Dc, 0, 0, SRCCOPY);
     }
 
-    if (filter == PRESENT_FILTER_BILINEAR && (destinationWidth % sourceWidth != 0 || destinationHeight % sourceHeight != 0))
+    stretchMode = filter == PRESENT_FILTER_BILINEAR
+                  && (destinationWidth % sourceWidth != 0 || destinationHeight % sourceHeight != 0)
+        ? HALFTONE
+        : COLORONCOLOR;
+
+    /* The window's own picture is already in system memory: only a surface needs the detour. */
+    if (presenter->IsFullscreen && presenter->Back)
     {
-        SetStretchBltMode(dc, HALFTONE);
+        RECT destination;
+        SetRect(&destination, destinationX, destinationY, destinationX + destinationWidth, destinationY + destinationHeight);
+        return PresentSurfaceStretch(presenter, dc, &destination, pixels, dib, sourceWidth, sourceHeight, stretchMode);
+    }
+
+    SetStretchBltMode(dc, stretchMode);
+
+    if (stretchMode == HALFTONE)
         SetBrushOrgEx(dc, 0, 0, NULL);
-    }
-    else
-    {
-        SetStretchBltMode(dc, COLORONCOLOR);
-    }
 
     return StretchDIBits(dc, destinationX, destinationY, destinationWidth, destinationHeight, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib,
                          DIB_RGB_COLORS, SRCCOPY) > 0;
@@ -685,7 +733,7 @@ static VOID PresentGdi(PPRESENT_DDRAW presenter)
         FillRect(dc, &fullRect, (HBRUSH)GetStockObject(BLACK_BRUSH));
     }
 
-    PresentBlitPicture(dc, destinationX, destinationY, destinationWidth, destinationHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
+    PresentBlitPicture(presenter, dc, destinationX, destinationY, destinationWidth, destinationHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
 
     /* #154: remember where the frame went, and show a text selection by inverting it. */
     presenter->LastDestinationX = destinationX;
@@ -1137,8 +1185,7 @@ static BOOL PresentSharpOnCard(
     if (!whole || FAILED(IDirectDrawSurface7_GetDC(whole, &dc)))
         return FALSE;
 
-    SetStretchBltMode(dc, COLORONCOLOR);
-    isDrawn = StretchDIBits(dc, 0, 0, source.right, source.bottom, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib, DIB_RGB_COLORS, SRCCOPY) > 0;
+    isDrawn = PresentSurfaceStretch(presenter, dc, &source, pixels, dib, sourceWidth, sourceHeight, COLORONCOLOR);
     IDirectDrawSurface7_ReleaseDC(whole, dc);
     return isDrawn && SUCCEEDED(IDirectDrawSurface7_Blt(back, (LPRECT)destination, whole, &source, DDBLT_WAIT, NULL));
 }
@@ -1227,7 +1274,7 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
 
         if (!isDone && SUCCEEDED(IDirectDrawSurface7_GetDC(back, &dc)))
         {
-            isDone = PresentBlitPicture(dc, fitX, fitY, fitWidth, fitHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
+            isDone = PresentBlitPicture(presenter, dc, fitX, fitY, fitWidth, fitHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
             IDirectDrawSurface7_ReleaseDC(back, dc);
         }
     }
