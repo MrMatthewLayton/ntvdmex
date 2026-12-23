@@ -164,6 +164,11 @@ typedef struct _PRESENT_DDRAW
      */
     INT IsOsdOff;
     INT IsUnbuffered;
+    /* #427: stretch into system memory and copy the result to a DirectDraw surface, because this
+     * Windows is slow at drawing onto one (PresentSurfaceStretch). Not a setting: the host sets
+     * it from the Windows version. 0 = draw straight onto the surface, XP's fast path.
+     */
+    INT IsSurfaceDrawSlow;
     INT   Tint;          /* #229: PRESENT_TINT_* (present_scale.h), 0 = Default */
     INT   IsModeVesa;    /* #228: the guest is in a VESA mode (Auto aspect = square pixels) */
     PVOID MemoryDc;
