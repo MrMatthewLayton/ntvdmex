@@ -1,8 +1,9 @@
 # NTVDMEX
 
-**A replacement for `ntvdm.exe` on Windows XP SP3 (32-bit).** It runs MS-DOS and Windows 3.x
-programs on the real CPU, in the processor's Virtual-8086 mode, rather than in a software
-emulator, and puts each one in its own window on the XP desktop.
+**A replacement for `ntvdm.exe` on Windows XP SP3 (32-bit), and for DOS programs on Windows 7
+(32-bit).** It runs MS-DOS and Windows 3.x programs on the real CPU, in the processor's
+Virtual-8086 mode, rather than in a software emulator, and puts each one in its own window on
+the desktop.
 
 ![DOS programs under NTVDMEX: Skyroads, Doom, a DOS prompt and QuickBASIC, each in its own window](docs/screenshots/msdos.png)
 
@@ -31,12 +32,13 @@ such as Doom run through the DPMI host NTVDMEX provides.
 
 ## Status
 
-NTVDMEX is under active development and has not had a first release yet. The programs
-above have been tested on the maintainer's XP machines; plenty of others will not work yet.
-Known gaps and planned work are in the [issue tracker](https://github.com/MrMatthewLayton/ntvdmex/issues).
+NTVDMEX is under active development; [the releases](https://github.com/MrMatthewLayton/ntvdmex/releases)
+are alphas. The programs above have been tested on the maintainer's XP machines; plenty of
+others will not work yet. Known gaps and planned work are in the [issue tracker](https://github.com/MrMatthewLayton/ntvdmex/issues).
 
-- **Windows XP SP3, 32-bit only.** Virtual-8086 mode does not exist in 64-bit Windows, so
-  there will be no 64-bit version.
+- **32-bit Windows only: XP SP3, or 7 SP1 for DOS programs.** Windows 3.x programs do not start
+  on Windows 7 yet. Virtual-8086 mode does not exist in 64-bit Windows, so there will be no
+  64-bit version.
 - **It replaces `ntvdm.exe` for the whole machine** while installed. Installing and
   uninstalling are a single registry value; stock NTVDM is never modified.
 

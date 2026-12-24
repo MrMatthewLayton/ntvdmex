@@ -1,4 +1,4 @@
-NTVDMEX -- a replacement MS-DOS / Win16 virtual machine for Windows XP (32-bit)
+NTVDMEX -- a replacement MS-DOS / Win16 virtual machine for 32-bit Windows XP and 7
 ==============================================================================
 
 WHAT IT IS
@@ -12,6 +12,9 @@ REQUIREMENTS
   Windows XP, 32-bit, Service Pack 3. An administrator account for install.bat
   and uninstall.bat (they write HKEY_LOCAL_MACHINE). Running programs afterwards
   needs no special rights.
+  Windows 7, 32-bit, Service Pack 1: DOS programs run; 16-bit Windows programs do
+  not start there yet. Right-click install.bat, uninstall.bat and choose Run as
+  administrator.
   Windows 2000: this build LOADS there (earlier ones refused with a missing
   KERNEL32 entry point) but has not been run there by anyone yet. If you try it,
   debug\out\ntvdmhost.log is what to send back, whatever happens.
