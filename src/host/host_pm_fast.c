@@ -40,15 +40,15 @@ typedef struct
     BOOL  IsPatched;
 } PM_FAST_SITE;
 
+extern VOID DpmiFastExit(VOID);
+extern VOID DpmiFastExitEnd(VOID);
+
 /* Shared with the stubs and dpmi_enter.S. */
 WORD           g_PmFastHostDs;
 DWORD          g_PmFastGuestDs;
 DWORD          g_PmFastGuestEip;
 volatile BYTE *g_PmFastTib;
 volatile DWORD g_PmFastExitTaken;
-
-extern VOID DpmiFastExit(VOID);
-extern VOID DpmiFastExitEnd(VOID);
 
 BOOL g_PmFastOn;
 static BYTE *g_PmFastStubs;
