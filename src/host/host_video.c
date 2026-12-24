@@ -359,6 +359,32 @@ VOID ModeYRemapFlushReport(VOID)
  * short-lived, a surface lock for one, so waiting for it costs a stall where failing cost the program.
  */
 #define MODEY_MAP_TRIES     2000u
+#define MODEY_MAP_NAME_TRY  16u     /* Still taken after this many: say what is there */
+#define MODEY_MAP_NAME_MAX  4u      /* Reports a run */
+
+static VOID ModeYMapNameTaker(VOID)
+{
+    static UINT reportCount;
+    MEMORY_BASIC_INFORMATION memoryInfo;
+    CHAR buffer[200];
+    CHAR *cursor = buffer;
+
+    if (reportCount >= MODEY_MAP_NAME_MAX)
+        return;
+
+    ++reportCount;
+
+    if (VirtualQuery((LPCVOID)(ULONG_PTR)VIDEO_APERTURE_BASE, &memoryInfo, sizeof memoryInfo) != sizeof memoryInfo)
+        return;
+
+    cursor = LogPut(cursor, "MODEY-REMAP window taken: state="); cursor = LogHex(cursor, memoryInfo.State);
+    cursor = LogPut(cursor, " type="); cursor = LogHex(cursor, memoryInfo.Type);
+    cursor = LogPut(cursor, " protect="); cursor = LogHex(cursor, memoryInfo.Protect);
+    cursor = LogPut(cursor, " allocation="); cursor = LogHex(cursor, (DWORD)(ULONG_PTR)memoryInfo.AllocationBase);
+    cursor = LogPut(cursor, " size="); cursor = LogHex(cursor, (DWORD)memoryInfo.RegionSize);
+    cursor = LogPut(cursor, "\r\n");
+    LogAppend(LOG_PATH, buffer, cursor);
+}
 
 static BOOL ModeYMapWindow(HANDLE section)
 {
@@ -371,6 +397,10 @@ static BOOL ModeYMapWindow(HANDLE section)
             return TRUE;
 
         ++g_ModeYMapRetries;
+
+        if (attempt == MODEY_MAP_NAME_TRY)
+            ModeYMapNameTaker();
+
         Sleep(attempt ? 1 : 0);
     }
 
