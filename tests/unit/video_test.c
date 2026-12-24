@@ -3842,6 +3842,7 @@ INT main(VOID)
           CHECK(!g_Video.IsGraphicsFontUser && VEC(0x43) == ((UINT32)VDD_FONT8X16_SEG << 16) && VEC(0x1F) == 0x51000010u,
                 "#266: a mode set takes INT 43h back to the ROM; INT 1Fh (a POST vector) is left as set");
           VddVideoReset(&g_Video);   /* INT 1Fh back to ours for the tests after */
+          CHECK(g_Video.AttributeMode == 0x0C, "reset: line graphics and blink are on before any mode set (#429)");
 #undef VEC
         }
 

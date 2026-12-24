@@ -8990,7 +8990,6 @@ VOID VddVideoReset(PVOID context)
     state->IsBlink = 1;
     state->IsUserFontOn = 0;
     state->FontBlocksLoaded = 0;                                    /* #185: blocks 1-7 empty at power-on */
-    state->AttributeMode = (BYTE)(state->AttributeMode | VIDEO_AR_MODE_BLINK);
     state->CrtcCursor = 0;
     state->ModeQueryCount = 0;
     state->CursorRow = state->CursorColumn = 0;
@@ -9025,6 +9024,12 @@ VOID VddVideoReset(PVOID context)
     state->IsModeSetNoClear = 0;   /* 40:87h = 60h at power-on */
     state->VesaDacWidth = VIDEO_DAC_WIDTH_6;                      /* the power-on RAMDAC is a VGA's: 6 bits */
     VideoLoadDefaultPalette(state);
+    /* [CAUTION]: AFTER THE PALETTE, WHICH CLEARS IT. (#429) A mode set loads the palette and then
+     * the registers; here the registers came first, so line graphics were off until the guest set a
+     * mode. QuickBASIC never does: every ninth column of its bars was blank until SCREEN 12 and
+     * back.
+     */
+    state->AttributeMode = state->AttributeRegisters[VIDEO_AR_MODE];
 
     if (state->VideoMemory)
         VideoClearText(state, VIDEO_ATTRIBUTE_NORMAL);
