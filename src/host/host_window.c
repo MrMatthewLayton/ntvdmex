@@ -38,6 +38,7 @@
 #include "host_settings.h"
 #include "host_timing.h"
 #include "host_video.h"
+#include "main.h"
 #include "host_cdrom.h"
 
 /* dwExtraInfo tag on keystrokes WE synthesise with SendInput (the Start-menu
@@ -3350,6 +3351,7 @@ static VOID HostPauseSet(INT isOn)
     if (isOn)
     {
         DWORD index;
+        DWORD parkedBefore = g_PauseCooperative;
 
         if (g_PauseWant || g_Headless || g_WowLaunch || !g_HostCpu)
             return;
@@ -3365,6 +3367,9 @@ static VOID HostPauseSet(INT isOn)
         for (index = 0; index < PAUSE_SUSPEND_TRIES && g_PauseWant; ++index)
         {
             CONTEXT context;
+
+            if (g_PauseCooperative != parkedBefore)
+                break;                              /* it has parked itself: nothing left to catch */
 
             if (InterlockedCompareExchange(&g_AsyncContextWrite, 1, 0) != 0)
             {
@@ -3413,6 +3418,26 @@ static VOID HostPauseSet(INT isOn)
             cursor = LogPut(cursor, " parked-in-loop="); cursor = LogDecimal(cursor, g_PauseCooperative); cursor = LogPut(cursor, ")\r\n");
             LogAppend(LOG_PATH, buffer, cursor); }
     }
+}
+
+/* STOP THE GUEST BEFORE A DIALOG IS BUILT, NOT WHEN IT TAKES THE FOCUS. (#427)
+ * A mode-Y guest leaves A0000 unmapped for an instant at every plane change (see ModeYMapWindow).
+ * Building a dialog makes mappings that live as long as the dialog does, and one of them landing in
+ * that instant keeps the address: by hand on Windows 7, Settings opened over Doom, the remap gave up
+ * after 2,000 tries and the guest's next store had no page behind it.
+ */
+static VOID HostModalEnter(VOID)
+{
+    HostPauseSet(TRUE);
+}
+
+/* The window gets its focus back as the dialog closes and that ends the pause; this is for the dialog
+ * that never took the focus. If the user has gone to another program, the pause stands.
+ */
+static VOID HostModalLeave(HWND window)
+{
+    if (GetForegroundWindow() == window)
+        HostPauseSet(FALSE);
 }
 
 static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -3800,14 +3825,21 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
          * touches 0x3DA is unaffected.
          */
         {   static DWORD lastPresent = 0;
+            static DWORD lastHookPresent = 0;
             DWORD nowTicks = GetTickCount();
             INT stale = (DWORD)(nowTicks - lastPresent) >= VID_PRESENT_STALE_MS;
             /* Auto: the hook owns the cadence; the timer presents only when it has
              * gone quiet (a guest that never polls the retrace), never on top of it --
              * the first cut presented 112 frames twice in 30 s that way.
+             *
+             * [CAUTION]: QUIET IS COUNTED FROM THE LAST HOOK, NOT THE LAST PRESENT. Counted from
+             * the last present, the timer's own pictures held it off for two frames each, on
+             * a clock that steps by 15.6 ms: about 32 a second at the very best. By hand on
+             * Windows 7 (#427) Doom drew 35 a second and 24 to 27 reached the screen. Once the
+             * hook is quiet the tick's own floor, 90% of a frame, sets the rate.
              */
             int timerOk = g_UiTickMinimumMs == UITICK_AUTO /* stays int: INT here moves the compiled code */
-                           ? ((DWORD)(nowTicks - lastPresent) >= UI_PRESENT_STALE_FRAMES * (VddVideoFrameUs(&g_Video) / MICROSECONDS_PER_MILLISECOND_U))
+                           ? ((DWORD)(nowTicks - lastHookPresent) >= UI_PRESENT_STALE_FRAMES * (VddVideoFrameUs(&g_Video) / MICROSECONDS_PER_MILLISECOND_U))
                            : (VddVideoIsPresentReady(&g_Video) || stale);
 
             if (g_UiForced || timerOk)
@@ -3815,7 +3847,10 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
                 lastPresent = nowTicks;
 
                 if (g_UiForced)
+                {
+                    lastHookPresent = nowTicks;
                     ++g_UiHookPresents;
+                }
                 else
                     ++g_UiTimerPresents;
 
@@ -4264,7 +4299,9 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
             return 0;
 
         case IDM_FILE_OPEN:
+            HostModalEnter();
             OpenProgramDialog(window);
+            HostModalLeave(window);
             return 0;   /* #153 */
 
         /* #154: the text-mode Edit menu -- see g_MarkMode. */
@@ -4351,14 +4388,21 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
                       "This machine will go back to using its own ntvdm.exe for " \
                       "MS-DOS and 16-bit Windows programs."
 
+            HostModalEnter();
+
             if (MessageBoxA(window, want ? HOST_INSTALL_CONFIRM_TEXT : HOST_UNINSTALL_CONFIRM_TEXT,
                             HOST_PRODUCT_NAME, MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            {
+                HostModalLeave(window);
                 return 0;
+            }
 
             message[0] = 0;
             isOk = InstallPerform(want, INSTALL_UNFORCED, message, sizeof message);
+            HostModalEnter();
             MessageBoxA(window, message, HOST_PRODUCT_NAME,
                         MB_OK | (isOk ? MB_ICONINFORMATION : MB_ICONERROR));
+            HostModalLeave(window);
             return 0; }
 
         case IDM_FILE_STATUS:
@@ -4366,16 +4410,17 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
             CHAR message[2048];
             message[0] = 0;
             InstallStatusText(message, sizeof message);
+            HostModalEnter();
             MessageBoxA(window, message, HOST_PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
+            HostModalLeave(window);
             return 0; }
 
         case IDM_FILE_SETTINGS:
-            /* Modal, on the UI thread. The guest keeps running throughout -- it lives
-             * on the exec thread, and the PIT is paced by its own thread -- so this
-             * freezes the picture, not the machine.
-             */
+            /* Modal, on the UI thread, with the guest paused from before it is built. */
+            HostModalEnter();
             DialogBoxParamA(GetModuleHandleA(NULL), MAKEINTRESOURCEA(IDD_SETTINGS),
                             window, SettingsDialogProcedure, 0);
+            HostModalLeave(window);
             return 0;
 
         case IDM_INPUT_CAPTURE:
@@ -4420,8 +4465,10 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
 #define HOST_ABOUT_TEXT "A from-scratch ntvdm.exe for Windows XP.\r\n" \
                         "MS-DOS on the real CPU in V86, and 16-bit Windows through " \
                         "the system's own krnl386."
+            HostModalEnter();
             ShellAboutA(window, HOST_ABOUT_TITLE, HOST_ABOUT_TEXT,
                         LoadIconA(GetModuleHandleA(NULL), MAKEINTRESOURCEA(IDI_MAINICON)));
+            HostModalLeave(window);
             return 0;
 
         /* [INFO]: The way back to a window that was never shown. Not a toggle: "hide it
@@ -5052,6 +5099,22 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
 
             if (g_CpuSpeedPeriods)
                 CpuSpeedTimelineDump("CLOSE2:"); }
+
+        /* #427: ...and what reached the screen, which "it feels like 30" needs. Closing the window
+         * races the full report, and the report often loses.
+         */
+        {   CHAR closeLine[256], *closeCursor = closeLine;
+            closeCursor = LogPut(closeCursor, "CLOSE3: run_ms=");  closeCursor = LogDecimal(closeCursor, GetTickCount() - g_StartMs);
+            closeCursor = LogPut(closeCursor, " presents_hook=");  closeCursor = LogDecimal(closeCursor, g_UiHookPresents);
+            closeCursor = LogPut(closeCursor, " presents_timer="); closeCursor = LogDecimal(closeCursor, g_UiTimerPresents);
+            closeCursor = LogPut(closeCursor, " plane_moves=");    closeCursor = LogDecimal(closeCursor, g_ModeYSwaps);
+            closeCursor = LogPut(closeCursor, " map_retries=");    closeCursor = LogDecimal(closeCursor, g_ModeYMapRetries);
+            closeCursor = LogPut(closeCursor, " map_failed=");     closeCursor = LogDecimal(closeCursor, g_ModeYFail);
+            closeCursor = LogPut(closeCursor, " sb_blocks=");      closeCursor = LogDecimal(closeCursor, g_Sb.BlocksChecked);
+            closeCursor = LogPut(closeCursor, " sb_flat=");        closeCursor = LogDecimal(closeCursor, g_Sb.BlocksFlat);
+            closeCursor = LogPut(closeCursor, " sb_repeated=");    closeCursor = LogDecimal(closeCursor, g_Sb.BlocksReplayedLoud);
+            closeCursor = LogPut(closeCursor, "\r\n");
+            LogAppend(LOG_PATH, closeLine, closeCursor); }
 
         /* PANIC-STOP THE SOUND, HERE, BEFORE ANYTHING ELSE UNWINDS.
          * Closing the window used to leave notes sounding until the host was

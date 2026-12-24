@@ -3320,6 +3320,7 @@ PSTR StartupStartServices(PSTR cursor)
      * on -- audible as a pitch error, not as an error message.
      */
     g_Wave.WantsDirectSound = (g_Settings.Values[SET_AUDIOAPI] == 1);          /* #234 */
+    g_Wave.IsCursorCoarse = VdmHostIsNt61OrLater();                            /* #427: measured on Windows 7 */
     g_Wave.IsForcedSilent = g_Safe.AudioOut;                 /* s90 #132: SAFE MODE */
     g_Wave.MidiChoice = (INT)(g_Settings.Values[SET_MIDI] < MIDI_ROUTE_COUNT ? g_Settings.Values[SET_MIDI] : 0);  /* #136 */
     /* #155: BUILT-IN GS -- the hosted synth, started when a guest enters MPU UART mode.
@@ -4925,6 +4926,17 @@ INT StartupRegisterVdm(
 
     /* V86 address space, then register as a VDM with the kernel (order matters). */
     VdmSetupMemory();
+
+    /* Windows 7 only: VdmInitialize there needs the UMA committed first (see v86.h). */
+    if (VdmHostIsNt61OrLater())
+    {
+        LONG upperStatus = VdmCommitUpperMemory();
+
+        cursor = LogPut(cursor, "STAGE1: Windows 7 VDM interface -- UMA C0000-FFFFF committed, NTSTATUS=0x");
+        cursor = LogHex(cursor, (UINT)upperStatus);
+        cursor = LogPut(cursor, "\r\n");
+    }
+
     vdmStatus = VdmRegisterWithKernel();
     cursor = LogPut(cursor, "STAGE1: v86_init NTSTATUS=0x"); cursor = LogHex(cursor, (UINT)vdmStatus); cursor = LogPut(cursor, "\r\n");
     cursor = StartupCheckInheritedVdmState(cursor);

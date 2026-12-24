@@ -14,8 +14,8 @@ wrong.
 **Under stock NTVDM** (`uninstall.bat`, then run it again), does it work? *(yes / no / not
 tried)*
 
-**The machine:** Windows XP SP3 32-bit, real or virtual; the processor; the graphics and
-sound hardware.
+**The machine:** Windows XP SP3 or Windows 7 SP1 (32-bit), real or virtual; the
+processor; the graphics and sound hardware.
 
 **The build:** the zip's name (`ntvdmex-<date>-<sha>.zip`) or the commit.
 

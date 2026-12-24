@@ -13,6 +13,8 @@
  */
 
 #include "host_report.h"
+#include <windows.h>
+#include <tlhelp32.h>
 #include "host_state.h"
 #include "log.h"
 #include "ne.h"
@@ -38,9 +40,16 @@
 #include "host_io.h"
 #include "host_irq.h"
 #include "host_timing.h"
+#include "host_pm_fast.h"
 #include "host_video.h"
 #include "host_window.h"
 #include "host_wow.h"
+
+#define FILETIME_PER_MS         10000u          /* 100 ns units */
+#define REPORT_IRQ_TABLE_BYTES  (16u * 36u)     /* 16 lines, 36 bytes apart */
+#define REPORT_SCAN_COPY_WORDS  16384u
+
+static DWORD g_ReportScanCopy[REPORT_SCAN_COPY_WORDS];
 
 PSTR ReportStartMode(PSTR cursor)
 {
@@ -213,6 +222,13 @@ static PSTR ReportPresentTiming(PSTR cursor)
     cursor = LogPut(cursor, " bufs=");       cursor = LogDecimal(cursor, (DWORD)g_PresentDdraw.FlipBuffers);
     cursor = LogPut(cursor, " ourwait=");    cursor = LogDecimal(cursor, (DWORD)g_PresentDdraw.IsFlipOurWait);
     cursor = LogPut(cursor, g_PresentDdraw.IsFlipDriverTimed ? " path=driverflag}" : " path=triple}");
+    cursor = LogPut(cursor, " mean_us{draw=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseDrawUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, " wait=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseWaitUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, " flip=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseFlipUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, "}");
     cursor = LogPut(cursor, " winsize="); cursor = LogDecimal(cursor, g_Settings.Values[SET_WINSIZE] + 1);
     cursor = LogPut(cursor, "x scaler="); cursor = LogDecimal(cursor, g_Settings.Values[SET_SCALER]);
     return cursor;
@@ -1047,6 +1063,8 @@ static PSTR ReportDmaAndSoundBlaster(PSTR cursor)
      */
     cursor = LogPut(cursor, " QUEUE: starved="); cursor = LogHex(cursor, g_Wave.Starved);
     cursor = LogPut(cursor, " drain_max=");      cursor = LogHex(cursor, g_Wave.DrainMax);
+    cursor = LogPut(cursor, " ds_lead_max=");    cursor = LogDecimal(cursor, g_Wave.DirectSoundLeadMax);
+    cursor = LogPut(cursor, " ds_late=");        cursor = LogDecimal(cursor, g_Wave.DirectSoundLate);
     cursor = LogPut(cursor, " wr_fail=");        cursor = LogHex(cursor, g_Wave.Underruns);
     cursor = LogPut(cursor, " drain_hist=");
     { UINT32 bufferIndex;
@@ -1119,6 +1137,57 @@ static PSTR ReportDmaAndSoundBlaster(PSTR cursor)
     return cursor;
 }
 
+/* End of run: the processor time each thread took, in the order they were created. (#427) */
+static PSTR ReportThreadTimes(PSTR cursor)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    DWORD uiThreadId = g_Window ? GetWindowThreadProcessId(g_Window, NULL) : 0;
+    THREADENTRY32 entry;
+    BOOL isMore;
+
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return cursor;
+
+    entry.dwSize = sizeof entry;
+    cursor = LogPut(cursor, "\r\nSTAGE2: threads run_ms="); cursor = LogDecimal(cursor, GetTickCount() - g_StartMs);
+    cursor = LogPut(cursor, " [name user_ms+kernel_ms prio]:");
+
+    for (isMore = Thread32First(snapshot, &entry); isMore; isMore = Thread32Next(snapshot, &entry))
+    {
+        FILETIME created;
+        FILETIME exited;
+        FILETIME kernel;
+        FILETIME user;
+        HANDLE thread;
+
+        if (entry.th32OwnerProcessID != GetCurrentProcessId())
+            continue;
+
+        thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+
+        if (!thread)
+            continue;
+
+        if (GetThreadTimes(thread, &created, &exited, &kernel, &user)
+            && (user.dwLowDateTime | kernel.dwLowDateTime) != 0)
+        {
+            cursor = LogPut(cursor, " ");
+            cursor = LogPut(cursor, entry.th32ThreadID == g_GuestThreadId ? "guest"
+                                    : entry.th32ThreadID == uiThreadId ? "ui"
+                                    : "other");
+            cursor = LogPut(cursor, " ");  cursor = LogDecimal(cursor, user.dwLowDateTime / FILETIME_PER_MS);
+            cursor = LogPut(cursor, "+");  cursor = LogDecimal(cursor, kernel.dwLowDateTime / FILETIME_PER_MS);
+            cursor = LogPut(cursor, " p"); cursor = LogDecimal(cursor, (DWORD)(GetThreadPriority(thread) + THREAD_BASE_PRIORITY_LOWRT));
+            cursor = LogPut(cursor, ";");
+        }
+
+        CloseHandle(thread);
+    }
+
+    CloseHandle(snapshot);
+    return cursor;
+}
+
 /* End of run: DMX's mixer task as found in guest memory, and who polled the DMA count and from where. */
 static PSTR ReportDmxTaskAndDmaPolls(PSTR cursor)
 {
@@ -1148,6 +1217,8 @@ static PSTR ReportDmxTaskAndDmaPolls(PSTR cursor)
       ULONG_PTR lim = 0x7ff00000u;
       UINT found = 0;
       UINT tries;
+      static const BYTE expectedStub[] = { 0x60, 0x1E, 0x06, 0x0F, 0xA0 };
+      BOOL isDoom = FALSE;
       /* [CAUTION]: 0x03b431f0 IS DOOM'S ADDRESS, AND ONLY DOOM'S. Reading it unguarded is
        * the very mistake the note above says the scan got wrong -- made again,
        * one line below the warning. Under Doom the page is mapped and the probe
@@ -1158,19 +1229,34 @@ static PSTR ReportDmxTaskAndDmaPolls(PSTR cursor)
        */
       cursor = LogPut(cursor, " DMXCHK=");
 
-      if (MemoryReadable((ULONG_PTR)stub, 5))
-          for (tries = 0; tries < 5; ++tries)
-              cursor = LogHexByte(cursor, stub[tries]);                                   /* expect 601e060fa0 */
+      if (MemoryReadable((ULONG_PTR)stub, sizeof expectedStub))
+      {
+          isDoom = TRUE;
+
+          for (tries = 0; tries < sizeof expectedStub; ++tries)
+          {
+              cursor = LogHexByte(cursor, stub[tries]);
+
+              if (stub[tries] != expectedStub[tries])
+                  isDoom = FALSE;
+          }
+      }
       else
           cursor = LogPut(cursor, "unmapped");   /* not Doom: the probe has nothing to say */
 
       cursor = LogPut(cursor, " mixer=0x"); cursor = LogHex(cursor, mixer);
 
-      while (address < lim && found < 3)
+      /* [CAUTION]: ONLY FOR THE GUEST IT IS ABOUT. It walks every readable page of the process, and
+       * the window closes only after this report: on Windows 7 that held each finished DOS
+       * program's last screen up for 10 s (#427).
+       */
+      while (isDoom && address < lim && found < 3)
       {
           ULONG_PTR base;
           ULONG_PTR end;
           ULONG_PTR scan;
+          ULONG_PTR copyBase = 0;
+          SIZE_T copyLength = 0;
           INT readable;
 
           if (VirtualQuery((LPCVOID)address, &memoryInfo, sizeof memoryInfo) != sizeof memoryInfo)
@@ -1186,9 +1272,28 @@ static PSTR ReportDmxTaskAndDmaPolls(PSTR cursor)
 
           if (readable)
           {
-              for (scan = base; scan + 16u*36u <= end && found < 3; scan += 4)
+              /* THROUGH A COPY, BECAUSE THE ANSWER ABOVE GOES STALE: other threads are closing
+               * down and free memory while this walks it. One Doom run by hand on Windows 7
+               * (#427) faulted here and lost the rest of its report.
+               */
+              for (scan = base; scan + REPORT_IRQ_TABLE_BYTES <= end && found < 3; scan += 4)
               {
-                  const volatile DWORD *entryWords = (const volatile DWORD *)scan;
+                  const DWORD *entryWords;
+
+                  if (scan == base || scan + REPORT_IRQ_TABLE_BYTES > copyBase + copyLength)
+                  {
+                      copyBase = scan;
+                      copyLength = end - scan < sizeof g_ReportScanCopy ? end - scan : sizeof g_ReportScanCopy;
+
+                      if (scan < (ULONG_PTR)g_ReportScanCopy + sizeof g_ReportScanCopy
+                          && scan + copyLength > (ULONG_PTR)g_ReportScanCopy)
+                          break;                          /* our own copy would answer for the guest */
+
+                      if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)scan, g_ReportScanCopy, copyLength, NULL))
+                          break;
+                  }
+
+                  entryWords = (const DWORD *)(const VOID *)((const BYTE *)g_ReportScanCopy + (scan - copyBase));
 
                   if (entryWords[0] != mixer)
                       continue;
@@ -1216,15 +1321,12 @@ static PSTR ReportDmxTaskAndDmaPolls(PSTR cursor)
                    */
                   UINT irqIndex;
 
-                  if (scan + 16u * 36u > end)
-                      continue;                           /* table must fit */
-
                   ++found;
                   cursor = LogPut(cursor, " IRQTAB@0x"); cursor = LogHex(cursor, (DWORD)scan);
 
                   for (irqIndex = 0; irqIndex < 16; ++irqIndex)
                   {
-                      DWORD handle = *(const volatile DWORD *)(scan + irqIndex * 36u);
+                      DWORD handle = entryWords[irqIndex * 9u];
 
                       if (!handle)
                           continue;
@@ -2198,6 +2300,7 @@ static PSTR ReportModeY(PSTR cursor)
      * actually built from, plus the map-mask values the program really used.
      */
     ModeYTimelineReport();   /* NORTH STAR 1's measurement -- see g_ytl_* */
+    cursor = PmFastReport(cursor);                                                  /* #427 */
     cursor = LogPut(cursor, "STAGE2: modeY remap="); cursor = LogHex(cursor, (DWORD)g_ModeYRemap);
     cursor = LogPut(cursor, " swaps="); cursor = LogHex(cursor, g_ModeYSwaps);
     cursor = LogPut(cursor, " fanouts="); cursor = LogHex(cursor, g_ModeYFanouts);
@@ -2720,6 +2823,7 @@ PSTR ReportEndOfRun(
       cursor = ReportPmReflectedInterrupts(cursor, base);
       cursor = ReportTimerAndInterruptDelivery(cursor, base);
       cursor = ReportDmaAndSoundBlaster(cursor);
+      cursor = ReportThreadTimes(cursor);
       cursor = ReportDmxTaskAndDmaPolls(cursor);
       cursor = ReportDeviceIrqRetriesAndSoundBlocks(cursor, base, reportEnd);
       cursor = ReportAudioDevices(cursor);

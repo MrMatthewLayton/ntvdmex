@@ -16,6 +16,7 @@
 #include "present_ddraw.h"
 #include <windows.h>
 #include <ddraw.h>
+#include "present_nearest.h"
 #include "present_sharp.h"
 #include "present_scale.h"
 
@@ -24,12 +25,12 @@
 #define PRESENT_EXPORT_DIRECT_DRAW_CREATE_EX    "DirectDrawCreateEx"
 #define PRESENT_MONITOR_HZ_MIN                  40
 #define PRESENT_MONITOR_HZ_MAX                  240
-#define PRESENT_MONITOR_HZ_DEFAULT              60      /* When the driver will not say */
-#define PRESENT_FRAME_LINES_NUMERATOR           21u     /* A frame is ~21/20 of the visible lines */
+#define PRESENT_MONITOR_HZ_DEFAULT              60              /* When the driver will not say */
+#define PRESENT_FRAME_LINES_NUMERATOR           21u             /* A frame is ~21/20 of the visible lines */
 #define PRESENT_FRAME_LINES_DENOMINATOR         20u
-#define PRESENT_VBLANK_SPIN_US                  1200    /* Sleep to here, spin the rest */
+#define PRESENT_VBLANK_SPIN_US                  1200            /* Sleep to here, spin the rest */
 #define PRESENT_VBLANK_SPIN_MAX                 3000
-#define PRESENT_VBLANK_WRAP_LINES               4       /* Just after the blank */
+#define PRESENT_VBLANK_WRAP_LINES               4               /* Just after the blank */
 
 /* Depths. */
 #define PRESENT_BPP_INDEXED                     8
@@ -42,7 +43,7 @@
 #define PRESENT_SURFACE_BPP_32                  32
 #define PRESENT_CHANNEL_BITS                    8
 #define PRESENT_BYTES_PER_PIXEL_24              3
-#define PRESENT_GREY_RED                        30      /* An 8-bit surface: grey, percent */
+#define PRESENT_GREY_RED                        30              /* An 8-bit surface: grey, percent */
 #define PRESENT_GREY_GREEN                      59
 #define PRESENT_GREY_BLUE                       11
 
@@ -55,12 +56,12 @@
 /* Exclusive fullscreen. */
 #define PRESENT_DISPLAY_BPP                     32
 #define PRESENT_DISPLAY_BPP_FALLBACK            16
-#define PRESENT_FALLBACK_WIDTH                  640     /* The old forced mode, and the smallest staging surface */
+#define PRESENT_FALLBACK_WIDTH                  640 /* The old forced mode, and the smallest staging surface */
 #define PRESENT_FALLBACK_HEIGHT                 480
-#define PRESENT_BACK_BUFFERS                    2       /* Triple-buffered */
+#define PRESENT_BACK_BUFFERS                    2               /* Triple-buffered */
 #define PRESENT_TRIPLE_BUFFERS                  3
-#define PRESENT_MID_SCREEN_MARGIN               32      /* Lines from either edge */
-#define PRESENT_FLIP_STREAK_OUR_WAIT            30      /* Flips that never waited, then we time them */
+#define PRESENT_MID_SCREEN_MARGIN               32              /* Lines from either edge */
+#define PRESENT_FLIP_STREAK_OUR_WAIT            30              /* Flips that never waited, then we time them */
 
 #define PRESENT_DIRECT_DRAW                     ((LPDIRECTDRAW7)presenter->DirectDraw)
 #define PRESENT_SURFACE(p)                      ((LPDIRECTDRAWSURFACE7)(p))
@@ -71,7 +72,8 @@
  * only when the card cannot.
  */
 #define PRESENT_SHARP_BITS_PER_PIXEL            32
-#define PRESENT_DIB_ROW_ALIGN                   4u      /* A DIB's rows are DWORD aligned */
+#define PRESENT_RED_MASK_XRGB                   0x00FF0000u     /* A 32bpp pixel laid out as an RGBQUAD */
+#define PRESENT_DIB_ROW_ALIGN                   4u              /* A DIB's rows are DWORD aligned */
 
 typedef HRESULT (WINAPI *PFN_DIRECT_DRAW_CREATE_EX)(GUID *, LPVOID *, REFIID, IUnknown *);
 
@@ -138,6 +140,7 @@ static UINT32 *g_PresentEffect;
 static UINT32 *g_PresentEffectScratch;
 
 static PRESENT_MEMORY_BITMAP g_SharpFinal;      /* The picture at the destination size */
+static PRESENT_MEMORY_BITMAP g_SurfaceStretch;  /* #427: PresentSurfaceStretch's picture */
 static BOOL g_IsSharpRendered;                  /* g_SharpFinal is this frame, drawn ahead of the blit */
 
 static INT PresentEffectBuffersReady(VOID)
@@ -510,6 +513,117 @@ static BOOL PresentMemoryBitmapFit(PRESENT_MEMORY_BITMAP *memory, INT width, INT
     return TRUE;
 }
 
+/* #427: A GDI STRETCH ONTO A DIRECTDRAW SURFACE'S DC. On XP the card does it, in about a millisecond.
+ * On Windows 7 it does not: on the same Quadro K4000, 320x200 to a 1680x1050 back buffer took 485 ms
+ * (runs/w7-perf-20261223), and Doom's presents averaged 1.7 s. The same stretch into
+ * a DIB section took 2.6 ms, and copying that to the back buffer 3.7 ms. So where drawing onto a
+ * surface is slow, the stretch is done in system memory and the surface only gets the copy.
+ */
+static BOOL PresentSurfaceStretch(
+    PPRESENT_DDRAW presenter,
+    HDC surfaceDc,
+    const RECT *destination,
+    const BYTE *pixels,
+    PPRESENT_SNAPSHOT_DIB dib,
+    INT sourceWidth,
+    INT sourceHeight,
+    INT stretchMode)
+{
+    INT width = destination->right - destination->left;
+    INT height = destination->bottom - destination->top;
+    BOOL isInMemory = presenter->IsSurfaceDrawSlow && PresentMemoryBitmapFit(&g_SurfaceStretch, width, height);
+    HDC dc = isInMemory ? g_SurfaceStretch.Dc : surfaceDc;
+    INT left = isInMemory ? 0 : destination->left;
+    INT top = isInMemory ? 0 : destination->top;
+
+    SetStretchBltMode(dc, stretchMode);
+
+    if (stretchMode == HALFTONE)
+        SetBrushOrgEx(dc, 0, 0, NULL);
+
+    if (StretchDIBits(dc, left, top, width, height, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib, DIB_RGB_COLORS, SRCCOPY) <= 0)
+        return FALSE;
+
+    if (!isInMemory)
+        return TRUE;
+
+    return BitBlt(surfaceDc, destination->left, destination->top, width, height, dc, 0, 0, SRCCOPY);
+}
+
+/* #427: THE SAME STRETCH, WRITTEN STRAIGHT INTO THE SURFACE, where drawing onto one is slow. The way
+ * above still cost 10.2 ms of processor time a picture on Windows 7: at 55 pictures a second the
+ * presenter filled one of the two cores the host keeps to, and Doom, whose own thread fills the
+ * other, repeated 17 to 25% of its sound blocks. Each row is made in system memory and copied, so the
+ * surface is only ever written. FALSE = not a surface this can write; the caller draws it with GDI.
+ */
+static BOOL PresentSurfaceWrite(
+    PPRESENT_DDRAW presenter,
+    LPDIRECTDRAWSURFACE7 surface,
+    const RECT *destination,
+    const BYTE *pixels,
+    const PRESENT_SNAPSHOT_DIB *dib,
+    INT sourceWidth,
+    INT sourceHeight)
+{
+    static UINT columns[PRESENT_NEAREST_MAX_WIDTH];
+    static UINT32 rowPixels[PRESENT_NEAREST_MAX_WIDTH];
+    DDSURFACEDESC2 description;
+    INT width = destination->right - destination->left;
+    INT height = destination->bottom - destination->top;
+    BOOL isIndexed = dib->Header.biBitCount == PRESENT_BPP_INDEXED;
+    UINT stride = isIndexed ? ((UINT)sourceWidth + PRESENT_DIB_ROW_ALIGN - 1u) & ~(PRESENT_DIB_ROW_ALIGN - 1u)
+                            : (UINT)sourceWidth * (UINT)sizeof(UINT32);
+    INT madeRow = -1;
+    INT row;
+
+    if (!presenter->IsSurfaceDrawSlow || width <= 0 || height <= 0 || width > PRESENT_NEAREST_MAX_WIDTH
+        || sourceWidth <= 0 || sourceHeight <= 0)
+        return FALSE;
+
+    ZeroMemory(&description, sizeof description);
+    description.dwSize = sizeof description;
+
+    if (FAILED(IDirectDrawSurface7_Lock(surface, NULL, &description, DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR, NULL)))
+        return FALSE;
+
+    if (description.ddpfPixelFormat.dwRGBBitCount != PRESENT_BPP_DIRECT
+        || description.ddpfPixelFormat.dwRBitMask != PRESENT_RED_MASK_XRGB
+        || destination->left < 0
+        || destination->top < 0
+        || destination->right > (LONG)description.dwWidth
+        || destination->bottom > (LONG)description.dwHeight)
+    {
+        IDirectDrawSurface7_Unlock(surface, NULL);
+        return FALSE;
+    }
+
+    PresentNearestColumns(columns, (UINT)width, (UINT)sourceWidth);
+
+    for (row = 0; row < height; row++)
+    {
+        INT sourceRow = (INT)PresentNearestIndex((UINT)row, (UINT)height, (UINT)sourceHeight);
+        BYTE *out = (BYTE *)description.lpSurface + (size_t)(destination->top + row) * description.lPitch
+                    + (size_t)destination->left * sizeof(UINT32);
+
+        if (sourceRow != madeRow)
+        {
+            const BYTE *line = pixels + (size_t)sourceRow * stride;
+
+            if (isIndexed)
+                PresentNearestRowIndexed(rowPixels, line, (const UINT32 *)dib->Colors, columns, (UINT)width);
+            else
+                PresentNearestRowDirect(rowPixels, (const UINT32 *)line, columns, (UINT)width);
+
+            madeRow = sourceRow;
+        }
+
+        CopyMemory(out, rowPixels, (size_t)width * sizeof(UINT32));
+    }
+
+    IDirectDrawSurface7_Unlock(surface, NULL);
+    return TRUE;
+}
+
 static BOOL PresentBlitIsSharp(
     INT destinationWidth,
     INT destinationHeight,
@@ -577,6 +691,7 @@ static BOOL PresentSharpRender(
  * DirectDraw back buffer's DC. Returns non-zero when something was drawn.
  */
 static INT PresentBlitPicture(
+    PPRESENT_DDRAW presenter,
     HDC dc,
     INT destinationX,
     INT destinationY,
@@ -589,6 +704,7 @@ static INT PresentBlitPicture(
     INT filter)
 {
     BOOL isSharpRendered = g_IsSharpRendered;
+    INT stretchMode;
 
     g_IsSharpRendered = FALSE;
 
@@ -603,15 +719,23 @@ static INT PresentBlitPicture(
         return BitBlt(dc, destinationX, destinationY, destinationWidth, destinationHeight, g_SharpFinal.Dc, 0, 0, SRCCOPY);
     }
 
-    if (filter == PRESENT_FILTER_BILINEAR && (destinationWidth % sourceWidth != 0 || destinationHeight % sourceHeight != 0))
+    stretchMode = filter == PRESENT_FILTER_BILINEAR
+                  && (destinationWidth % sourceWidth != 0 || destinationHeight % sourceHeight != 0)
+        ? HALFTONE
+        : COLORONCOLOR;
+
+    /* The window's own picture is already in system memory: only a surface needs the detour. */
+    if (presenter->IsFullscreen && presenter->Back)
     {
-        SetStretchBltMode(dc, HALFTONE);
+        RECT destination;
+        SetRect(&destination, destinationX, destinationY, destinationX + destinationWidth, destinationY + destinationHeight);
+        return PresentSurfaceStretch(presenter, dc, &destination, pixels, dib, sourceWidth, sourceHeight, stretchMode);
+    }
+
+    SetStretchBltMode(dc, stretchMode);
+
+    if (stretchMode == HALFTONE)
         SetBrushOrgEx(dc, 0, 0, NULL);
-    }
-    else
-    {
-        SetStretchBltMode(dc, COLORONCOLOR);
-    }
 
     return StretchDIBits(dc, destinationX, destinationY, destinationWidth, destinationHeight, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib,
                          DIB_RGB_COLORS, SRCCOPY) > 0;
@@ -685,7 +809,7 @@ static VOID PresentGdi(PPRESENT_DDRAW presenter)
         FillRect(dc, &fullRect, (HBRUSH)GetStockObject(BLACK_BRUSH));
     }
 
-    PresentBlitPicture(dc, destinationX, destinationY, destinationWidth, destinationHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
+    PresentBlitPicture(presenter, dc, destinationX, destinationY, destinationWidth, destinationHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
 
     /* #154: remember where the frame went, and show a text selection by inverting it. */
     presenter->LastDestinationX = destinationX;
@@ -1134,17 +1258,40 @@ static BOOL PresentSharpOnCard(
     source.bottom = isWholeFirst ? sourceHeight * (INT)PresentSharpWholeScale((UINT)sourceHeight, (UINT)destinationHeight) : sourceHeight;
     whole = PresentFullscreenStageSurface(presenter, source.right, source.bottom);
 
-    if (!whole || FAILED(IDirectDrawSurface7_GetDC(whole, &dc)))
+    if (!whole)
         return FALSE;
 
-    SetStretchBltMode(dc, COLORONCOLOR);
-    isDrawn = StretchDIBits(dc, 0, 0, source.right, source.bottom, 0, 0, sourceWidth, sourceHeight, pixels, (BITMAPINFO *)dib, DIB_RGB_COLORS, SRCCOPY) > 0;
-    IDirectDrawSurface7_ReleaseDC(whole, dc);
+    isDrawn = PresentSurfaceWrite(presenter, whole, &source, pixels, dib, sourceWidth, sourceHeight);
+
+    if (!isDrawn)
+    {
+        if (FAILED(IDirectDrawSurface7_GetDC(whole, &dc)))
+            return FALSE;
+
+        isDrawn = PresentSurfaceStretch(presenter, dc, &source, pixels, dib, sourceWidth, sourceHeight, COLORONCOLOR);
+        IDirectDrawSurface7_ReleaseDC(whole, dc);
+    }
+
     return isDrawn && SUCCEEDED(IDirectDrawSurface7_Blt(back, (LPRECT)destination, whole, &source, DDBLT_WAIT, NULL));
+}
+
+/* Adds the time since *mark to *totalUs and moves the mark to now. (#427) */
+static VOID PresentPhaseEnd(LARGE_INTEGER *mark, ULONGLONG *totalUs)
+{
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+
+    if (!frequency.QuadPart && !QueryPerformanceFrequency(&frequency))
+        return;
+
+    QueryPerformanceCounter(&now);
+    *totalUs += (ULONGLONG)(((now.QuadPart - mark->QuadPart) * MICROSECONDS_PER_SECOND) / frequency.QuadPart);
+    *mark = now;
 }
 
 static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
 {
+    LARGE_INTEGER phaseMark;
     LPDIRECTDRAWSURFACE7 back = PRESENT_SURFACE(presenter->Back);
     LPDIRECTDRAWSURFACE7 staging;
     INT fitX;
@@ -1155,6 +1302,8 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
 
     if (!back)
         return;
+
+    QueryPerformanceCounter(&phaseMark);
 
     /* [INFO]: THE SAME LAYOUT THE WINDOW USES (PresentLayout). One function for both
      * renderers is the point: a setting that meant one thing windowed and another
@@ -1220,6 +1369,12 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
         {
             isDone = 1;
         }
+        else if (!isSharp
+                 && presenter->Filter != PRESENT_FILTER_BILINEAR
+                 && PresentSurfaceWrite(presenter, back, &sharpDestination, pixels, &dib, sourceWidth, sourceHeight))
+        {
+            isDone = 1;
+        }
         else
         {
             g_IsSharpRendered = isSharp && PresentSharpRender(fitWidth, fitHeight, pixels, &dib, sourceWidth, sourceHeight);
@@ -1227,7 +1382,7 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
 
         if (!isDone && SUCCEEDED(IDirectDrawSurface7_GetDC(back, &dc)))
         {
-            isDone = PresentBlitPicture(dc, fitX, fitY, fitWidth, fitHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
+            isDone = PresentBlitPicture(presenter, dc, fitX, fitY, fitWidth, fitHeight, pixels, &dib, sourceWidth, sourceHeight, presenter->Filter);   /* #325 */
             IDirectDrawSurface7_ReleaseDC(back, dc);
         }
     }
@@ -1296,10 +1451,12 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
         HRESULT result;
         INT isOurWait = presenter->IsVsync && presenter->IsFlipOurWait;
         PresentMonitorQuery(presenter);
+        PresentPhaseEnd(&phaseMark, &presenter->PhaseDrawUs);
 
         if (isOurWait)
         {
             PresentWaitVerticalBlank(presenter);
+            PresentPhaseEnd(&phaseMark, &presenter->PhaseWaitUs);
             flags = DDFLIP_WAIT | DDFLIP_NOVSYNC;
         }
         else if (presenter->FlipBuffers >= PRESENT_TRIPLE_BUFFERS)
@@ -1312,6 +1469,7 @@ static VOID PresentFullscreen(PPRESENT_DDRAW presenter)
             ++presenter->FlipMidScreen;
 
         result = IDirectDrawSurface7_Flip(primary, NULL, flags);
+        PresentPhaseEnd(&phaseMark, &presenter->PhaseFlipUs);
 
         if (result == DDERR_SURFACELOST)
         {

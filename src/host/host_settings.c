@@ -25,6 +25,7 @@
 #include "capture_video.h"
 #include "host_cdrom.h"
 #include "cdrom_policy.h"           /* s101: which letters the image combos offer */
+#include "../vdm/v86.h"
 #include "../dos/dos_sysvars.h"     /* DOS_CDS_FLAG_*: the floppy image's CDS entry */
 #define UITICK_CHOICES      5   /* The Settings combo's entries */
 
@@ -498,6 +499,7 @@ VOID SettingsApplyPresent(PRESENT_DDRAW *present, const NTVDMEX_SETTINGS *settin
     present->IsOsdOff    = settings->Values[SET_OSD]      ? 0 : 1;      /* #217 */
     present->Tint       = (INT)settings->Values[SET_TINT];             /* #229 */
     present->IsUnbuffered = settings->Values[SET_BUFFERED] ? 0 : 1;
+    present->IsSurfaceDrawSlow = VdmHostIsNt61OrLater();    /* #427: measured on Windows 7 */
     present->Aspect = (INT)settings->Values[SET_ASPECT];   /* PRESENT_ASPECT_*, not a flag */
     present->Scaler = (INT)settings->Values[SET_SCALER];
     /* Neither of these is a user setting -- see the note in settings.h about why
