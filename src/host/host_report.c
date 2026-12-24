@@ -40,6 +40,7 @@
 #include "host_io.h"
 #include "host_irq.h"
 #include "host_timing.h"
+#include "host_pm_fast.h"
 #include "host_video.h"
 #include "host_window.h"
 #include "host_wow.h"
@@ -2299,6 +2300,7 @@ static PSTR ReportModeY(PSTR cursor)
      * actually built from, plus the map-mask values the program really used.
      */
     ModeYTimelineReport();   /* NORTH STAR 1's measurement -- see g_ytl_* */
+    cursor = PmFastReport(cursor);                                                  /* #427 */
     cursor = LogPut(cursor, "STAGE2: modeY remap="); cursor = LogHex(cursor, (DWORD)g_ModeYRemap);
     cursor = LogPut(cursor, " swaps="); cursor = LogHex(cursor, g_ModeYSwaps);
     cursor = LogPut(cursor, " fanouts="); cursor = LogHex(cursor, g_ModeYFanouts);
