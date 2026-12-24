@@ -47,8 +47,8 @@ DWORD          g_PmFastGuestEip;
 volatile BYTE *g_PmFastTib;
 volatile DWORD g_PmFastExitTaken;
 
-extern BYTE DpmiFastExit[];
-extern BYTE DpmiFastExitEnd[];
+extern VOID DpmiFastExit(VOID);
+extern VOID DpmiFastExitEnd(VOID);
 
 BOOL g_PmFastOn;
 static BYTE *g_PmFastStubs;
