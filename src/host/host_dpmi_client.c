@@ -22,6 +22,7 @@
 #include "host_io.h"
 #include "host_irq.h"
 #include "host_mouse.h"
+#include "host_pm_fast.h"
 #include "host_timing.h"
 #include "host_video.h"
 #include "host_vddsvc.h"
@@ -1454,7 +1455,12 @@ static INT DpmiRunClientSlice(
         }
 
         QueryPerformanceCounter(&qpcStart);
-        DpmiEnterProtectedMode(tib);
+
+        if (g_PmFastOn)
+            PmFastRun(tib);                                                         /* #427 */
+        else
+            DpmiEnterProtectedMode(tib);
+
         QueryPerformanceCounter(&qpcEnd);
         {
             DWORD microseconds = QpcMicroseconds(qpcEnd.QuadPart - qpcStart.QuadPart);
@@ -2407,6 +2413,10 @@ static VOID DpmiRunClient(
         if (event == VDM_EVENT_IO || event == VDM_EVENT_IO_HW || event == VDM_EVENT_GPFAULT)
         {
             INT isIoHandled;
+
+            if (g_PmFastOn)
+                PmFastNoteTrap(tib);                                                /* #427 */
+
             HOST_LOCK();
             isIoHandled = HostTryIoPm(tib, &g_Bus);
             HOST_UNLOCK();
@@ -3035,6 +3045,7 @@ INT DpmiStartClientSession(
           cursor = base; }
         cursor = DpmiPatchClientIntSitesUpFront(cursor, base);
         cursor = DpmiLoadSessionKnobs(cursor, base);
+        PmFastInitialize(tib);                                                      /* #427 */
         cursor = DpmiInstallFaultReflect(cursor, base);
 
         DpmiRunClient(&cursor, base, tib, machine);

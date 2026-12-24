@@ -20,6 +20,7 @@
 #include "host_diag.h"
 #include "host_bios.h"
 #include "host_input.h"
+#include "host_pm_fast.h"
 
 #define ASYNC_SITE_MAX      96
 
@@ -594,6 +595,8 @@ INT AsyncInjectIrq(UINT irq)
          */
         if (!(cs & DPMI_SELECTOR_TI))
             AsyncWhyNote(irq, ASYNC_WHY_HOST_CS);
+        else if (PmFastIsExiting(context.Eip))
+            AsyncWhyNote(irq, ASYNC_WHY_PM_FAST_EXIT);      /* #427: half way out of the guest */
         else if (DpmiAsyncInjectPm(irq, &context))
         {
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_SEGMENTS;

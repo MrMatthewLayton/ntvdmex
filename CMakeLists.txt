@@ -106,6 +106,7 @@ add_executable(ntvdmhost
     src/host/host_startup.c
     src/host/host_exec.c
     src/host/host_dpmi_client.c
+    src/host/host_pm_fast.c
     src/host/host_report.c
     src/host/host_dpmi_int.c
     src/host/host_dpmi.c

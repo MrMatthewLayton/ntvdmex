@@ -142,3 +142,56 @@ DpmiTrapContinue:
     push dword ptr [ebx + 0x390]    /* guest EIP */
     mov  ebx, [ebx + 0x37C]         /* guest EBX */
     retf
+
+/* DpmiFastExit -- leave the guest without a trap (#427, src/host/host_pm_fast.c).
+   A stub jumps here from a guest I/O instruction. On entry: CS is still the guest's (flat), DS is
+   the host's, EDX is spare, everything else is the guest's; the guest's DS and the address of its
+   OUT are in g_PmFastGuestDs and g_PmFastGuestEip. This writes the guest into the VDM_TIB as the
+   kernel does for an I/O event, then resumes the host context DpmiEnterProtectedMode saved, so
+   that function "returns" just as it does after a trap. No instruction before the pushfd changes
+   the guest's flags. The async injector must not touch the thread between the two labels. */
+    .global _DpmiFastExit
+    .global _DpmiFastExitEnd
+_DpmiFastExit:
+    mov  edx, [_g_PmFastTib]
+    mov  [edx + 0x388], eax
+    mov  [edx + 0x384], ecx
+    mov  [edx + 0x37C], ebx
+    mov  [edx + 0x378], esi
+    mov  [edx + 0x374], edi
+    mov  [edx + 0x38C], ebp
+    mov  [edx + 0x39C], esp
+    mov  eax, [_g_PmFastGuestEip]
+    mov  [edx + 0x390], eax
+    mov  eax, [_g_PmFastGuestDs]
+    mov  [edx + 0x370], eax
+    mov  dword ptr [edx + 0x380], 0x3C5     /* the EDX the replaced mov would have loaded */
+    mov  eax, cs
+    mov  [edx + 0x394], eax
+    mov  eax, ss
+    mov  [edx + 0x3A0], eax
+    mov  eax, es
+    mov  [edx + 0x36C], eax
+    mov  eax, fs
+    mov  [edx + 0x368], eax
+    mov  eax, gs
+    mov  [edx + 0x364], eax
+    lss  esp, [edx + 0xD0]                  /* host Esp, SegSs */
+    pushfd
+    pop  dword ptr [edx + 0x398]
+    mov  dword ptr [edx + 0x5A8], 0         /* VDM_EVENT_IO */
+    mov  dword ptr [edx + 0x5B0], 0
+    mov  dword ptr [_g_PmFastExitTaken], 1
+    mov  es, word ptr [edx + 0xA0]
+    mov  fs, word ptr [edx + 0x9C]
+    mov  gs, word ptr [edx + 0x98]
+    mov  ebx, [edx + 0xB0]
+    mov  esi, [edx + 0xAC]
+    mov  edi, [edx + 0xA8]
+    mov  ebp, [edx + 0xC0]
+    push dword ptr [edx + 0xCC]
+    popfd
+    push dword ptr [edx + 0xC8]             /* host CS:EIP */
+    push dword ptr [edx + 0xC4]
+    retf
+_DpmiFastExitEnd:

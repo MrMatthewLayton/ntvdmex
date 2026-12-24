@@ -213,7 +213,7 @@ VOID AsyncWhyReport(VOID)
     static PCSTR const whyNames[ASYNC_WHY_MAX] = {
         "DELIVERED","badvec","in_pm_irq","pm_noirq","no_catcher","unhooked_pm",
         "no_app_timer","vIF_off","IF_off","arm_quiet","IN_FLIGHT","host_stack",
-        "not32","setctx_fail","HOST_CS","?f","?10","?11","?12","?13",
+        "not32","setctx_fail","HOST_CS","pm_fast_exit","?10","?11","?12","?13",
         "not_in_exec","pic_refuse","unhooked","suspend_fail","getctx_fail",
         "v86_IF_off","in_our_hdlr","observed","ctx_busy","left_exec","simint_rm","nested_tick" };
     CHAR base[1024];
