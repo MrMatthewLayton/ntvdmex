@@ -18,6 +18,7 @@
 #include "host_mouse.h"
 #include "host_window.h"
 #include "host_settings.h"
+#include "key_held.h"
 
 /* Scripted synthetic keystrokes, on the share so a test sequence can be changed between
  * runs without a rebuild. Whitespace-separated tokens, played once in order:
@@ -50,7 +51,7 @@
 
 #define KEY_TYPEMATIC_DELAY_US      g_TypematicDelayMicroseconds
 #define KEY_TYPEMATIC_PERIOD_US     g_TypematicPeriodMicroseconds
-#define LPARAM_KEY_PREVIOUS         0x40000000  /* bit 30: the key was already down (a repeat) */
+#define LPARAM_KEY_PREVIOUS         0x40000000  /* Bit 30: the key was already down (a repeat) */
 #define LPARAM_KEY_EXTENDED         0x01000000  /* WM_KEYDOWN lParam bit 24 */
 
 enum
@@ -83,17 +84,10 @@ enum
  */
 typedef DWORD (WINAPI *PFN_JOY_GET_POS_EX)(UINT, JOYINFOEX *);
 
-enum
-{
-    MODIFIER_LEFT_SHIFT = 0, MODIFIER_RIGHT_SHIFT = 1, MODIFIER_LEFT_CTRL = 2, MODIFIER_RIGHT_CTRL = 3, MODIFIER_LEFT_ALT = 4, MODIFIER_RIGHT_ALT = 5, MODIFIER_KEYS = 6
-};   /* g_ModifiersDown's bits */
-
-/* Used before their definitions below. */
-static VOID ModifierTrack(BYTE rawScancode, INT extended, INT down);
-
 /* ours generated / OS ones suppressed */
 UINT32 g_TypematicSent;
 UINT32 g_TypematicOsRepeats;
+UINT32 g_TypematicHeldBack;                    /* repeats not sent: the last one was still waiting */
 
 /* Spawn the joystick poll thread AT MOST ONCE, and only when a joystick is
  * configured. Called from SettingsApply, which runs at startup and on every
@@ -116,15 +110,16 @@ static LONGLONG g_TypematicDue;
 
 static volatile LONG g_WindowsKeyDown;         /* Win held -- maintained by the hook, see below */
 
-/* LOSING FOCUS RELEASES THE MODIFIERS:
+/* LOSING FOCUS RELEASES EVERY KEY THE GUEST THINKS IS DOWN:
  * Windows delivers a key's UP to whichever window has focus WHEN IT IS RELEASED. So
  * Alt+Tab away from us sends the guest Alt's make and never its break: 0040:0017 says
  * Alt is held for the rest of the run, and the first letter typed on return is an Alt
- * accelerator -- or, for a game reading port 60h, Ctrl stays "fired". Tracked here
- * from what we actually pushed (not from the BDA, which a guest hooking INT 09h never
- * updates), and released as synthetic breaks on WM_KILLFOCUS.
+ * accelerator -- or, for a game reading port 60h, Ctrl stays "fired". And it is not only
+ * the modifiers: an arrow held at that moment went on repeating until another key was
+ * pressed (#428). Tracked here from what we actually pushed (not from the BDA, which a
+ * guest hooking INT 09h never updates), and released as synthetic breaks on WM_KILLFOCUS.
  */
-static BYTE g_ModifiersDown;                              /* bits: 0 LSh 1 RSh 2 LCtl 3 RCtl 4 LAlt 5 RAlt */
+static KEY_HELD g_KeysHeld;
 
 static VOID KeyLatencyBucket(DWORD *histogram, DWORD milliseconds)
 {
@@ -280,9 +275,29 @@ VOID HostKeyTypematic(VOID)
      * the same mistake the PIT catch-up made, and it is worse here -- a burst of
      * makes is indistinguishable to the guest from the player hammering the key.
      */
-    g_TypematicDue = now.QuadPart + QpcTicks(KEY_TYPEMATIC_PERIOD_US);
-    HostKeyScancode(g_TypematicScanCode, g_TypematicExtended, INPUT_KEY_MAKE);
-    g_TypematicSent++;
+    HOST_LOCK();
+
+    /* [CAUTION]: ASKED AGAIN UNDER THE LOCK. Both threads get this far on the same deadline, and
+     * each used to send the repeat; and a release that came in between was followed by one more
+     * make.
+     */
+    if (g_TypematicOn && now.QuadPart >= g_TypematicDue)
+    {
+        g_TypematicDue = now.QuadPart + QpcTicks(KEY_TYPEMATIC_PERIOD_US);
+
+        /* ONE REPEAT AT A TIME. A repeat queued behind one the guest has not taken yet is a
+         * line scrolled after the key is let go: QuickBASIC, held for 5 s, ran on for 16 (#428).
+         */
+        if (VddInputScanCodesQueued(&g_Input) == 0)
+        {
+            HostKeyScancode(g_TypematicScanCode, g_TypematicExtended, INPUT_KEY_MAKE);
+            g_TypematicSent++;
+        }
+        else
+            g_TypematicHeldBack++;
+    }
+
+    HOST_UNLOCK();
 }
 
 DWORD WINAPI SynthKeyThread(LPVOID parameter)
@@ -744,35 +759,6 @@ static INT HostKeySpecial(BYTE rawScancode, INT extended, INT isBreak)
     return 1;
 }
 
-static VOID ModifierTrack(BYTE rawScancode, INT extended, INT down)
-{
-    INT bit = -1;
-
-    if (!extended) { if (rawScancode == INPUT_SCAN_LEFT_SHIFT)
-        bit = MODIFIER_LEFT_SHIFT;
-    else if (rawScancode == INPUT_SCAN_RIGHT_SHIFT)
-        bit = MODIFIER_RIGHT_SHIFT;
-                else if (rawScancode == INPUT_SCAN_CTRL)
-                    bit = MODIFIER_LEFT_CTRL;
-                else if (rawScancode == INPUT_SCAN_ALT)
-                    bit = MODIFIER_LEFT_ALT; }
-    else
-    {
-        if (rawScancode == INPUT_SCAN_CTRL)
-            bit = MODIFIER_RIGHT_CTRL;
-        else if (rawScancode == INPUT_SCAN_ALT)
-            bit = MODIFIER_RIGHT_ALT;
-    }
-
-    if (bit < 0)
-        return;
-
-    if (down)
-        g_ModifiersDown |= (BYTE)(1u << bit);
-    else
-        g_ModifiersDown &= (BYTE)~(1u << bit);
-}
-
 VOID KeyPushMake(LPARAM lParam)
 {
     BYTE rawScancode = (BYTE)((lParam >> WORD_SHIFT) & BYTE_MASK);
@@ -794,7 +780,7 @@ VOID KeyPushMake(LPARAM lParam)
 
     if (rawScancode) { HostKeyScancode(rawScancode, extended, INPUT_KEY_MAKE);
     HostKeyTypematicPress(rawScancode, extended);
-                 ModifierTrack(rawScancode, extended, INPUT_PRESSED); }
+                 KeyHeldNote(&g_KeysHeld, rawScancode, extended, TRUE); }
 }
 
 VOID KeyPushBreak(LPARAM lParam)
@@ -807,27 +793,20 @@ VOID KeyPushBreak(LPARAM lParam)
 
     if (rawScancode) { HostKeyTypematicRelease(rawScancode, extended);   /* stop repeating first */
                  HostKeyScancode(rawScancode, extended, INPUT_KEY_BREAK);
-                 ModifierTrack(rawScancode, extended, INPUT_RELEASED); }
+                 KeyHeldNote(&g_KeysHeld, rawScancode, extended, FALSE); }
 }
 
-VOID HostReleaseModifiers(VOID)
+VOID HostReleaseKeys(VOID)
 {
-    static const struct
+    INT key;
+
+    for (key = KeyHeldNext(&g_KeysHeld, 0); key != KEY_HELD_NONE; key = KeyHeldNext(&g_KeysHeld, (UINT)key + 1u))
     {
-        BYTE ScanCode;
-        INT IsExtended;
+        BYTE scanCode = (BYTE)((UINT)key % KEY_HELD_SCAN_CODES);
+        INT isExtended = (UINT)key >= KEY_HELD_SCAN_CODES;
+
+        KeyHeldNote(&g_KeysHeld, scanCode, isExtended, FALSE);
+        HostKeyTypematicRelease(scanCode, isExtended);
+        HostKeyScancode(scanCode, isExtended, INPUT_KEY_BREAK);
     }
-
-    mods[MODIFIER_KEYS] =
-        { {INPUT_SCAN_LEFT_SHIFT,0}, {INPUT_SCAN_RIGHT_SHIFT,0}, {INPUT_SCAN_CTRL,0}, {INPUT_SCAN_CTRL,1}, {INPUT_SCAN_ALT,0}, {INPUT_SCAN_ALT,1} };
-    INT index;
-
-    for (index = 0; index < MODIFIER_KEYS; ++index)
-        if (g_ModifiersDown & (1u << index))
-        {
-            HostKeyTypematicRelease(mods[index].ScanCode, mods[index].IsExtended);
-            HostKeyScancode(mods[index].ScanCode, mods[index].IsExtended, INPUT_KEY_BREAK);
-        }
-
-    g_ModifiersDown = 0;
 }

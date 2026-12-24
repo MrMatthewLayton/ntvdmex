@@ -4555,7 +4555,7 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
 
     case WM_KILLFOCUS:
         InputCaptureSet(window, FALSE);         /* never strand the user in a captured window */
-        HostReleaseModifiers();        /* ...nor the guest with Alt held forever */
+        HostReleaseKeys();             /* ...nor the guest with a key held forever */
         return 0;
 
     case WM_ENTERSIZEMOVE:
@@ -5113,6 +5113,10 @@ static LRESULT CALLBACK HostWindowProcedure(HWND window, UINT message, WPARAM wP
             closeCursor = LogPut(closeCursor, " sb_blocks=");      closeCursor = LogDecimal(closeCursor, g_Sb.BlocksChecked);
             closeCursor = LogPut(closeCursor, " sb_flat=");        closeCursor = LogDecimal(closeCursor, g_Sb.BlocksFlat);
             closeCursor = LogPut(closeCursor, " sb_repeated=");    closeCursor = LogDecimal(closeCursor, g_Sb.BlocksReplayedLoud);
+            closeCursor = LogPut(closeCursor, " key_queue_max=");  closeCursor = LogDecimal(closeCursor, g_Input.ScanCodeHighWater);
+            closeCursor = LogPut(closeCursor, " key_dropped=");    closeCursor = LogDecimal(closeCursor, g_Input.ScanCodesDropped);
+            closeCursor = LogPut(closeCursor, " key_repeats=");    closeCursor = LogDecimal(closeCursor, g_TypematicSent);
+            closeCursor = LogPut(closeCursor, " key_held_back=");  closeCursor = LogDecimal(closeCursor, g_TypematicHeldBack);
             closeCursor = LogPut(closeCursor, "\r\n");
             LogAppend(LOG_PATH, closeLine, closeCursor); }
 
