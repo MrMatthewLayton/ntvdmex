@@ -132,6 +132,12 @@ typedef struct _PRESENT_DDRAW
     INT IsFlipDriverTimed;
     INT FlipBuffers;
     INT IsFlipOurWait;
+    /* #427: where a full-screen present spends its time, microseconds in total: drawing the picture,
+     * our own wait for the blank, and the flip itself.
+     */
+    ULONGLONG PhaseDrawUs;
+    ULONGLONG PhaseWaitUs;
+    ULONGLONG PhaseFlipUs;
     INT FlipStreak;
     UINT32 SnapshotFrameNumber;
     INT      IsSnapshotSplit;

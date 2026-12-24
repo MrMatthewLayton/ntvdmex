@@ -221,6 +221,13 @@ static PSTR ReportPresentTiming(PSTR cursor)
     cursor = LogPut(cursor, " bufs=");       cursor = LogDecimal(cursor, (DWORD)g_PresentDdraw.FlipBuffers);
     cursor = LogPut(cursor, " ourwait=");    cursor = LogDecimal(cursor, (DWORD)g_PresentDdraw.IsFlipOurWait);
     cursor = LogPut(cursor, g_PresentDdraw.IsFlipDriverTimed ? " path=driverflag}" : " path=triple}");
+    cursor = LogPut(cursor, " mean_us{draw=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseDrawUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, " wait=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseWaitUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, " flip=");
+    cursor = LogDecimal(cursor, g_PresentDdraw.PresentFullscreenCount ? (DWORD)(g_PresentDdraw.PhaseFlipUs / g_PresentDdraw.PresentFullscreenCount) : 0);
+    cursor = LogPut(cursor, "}");
     cursor = LogPut(cursor, " winsize="); cursor = LogDecimal(cursor, g_Settings.Values[SET_WINSIZE] + 1);
     cursor = LogPut(cursor, "x scaler="); cursor = LogDecimal(cursor, g_Settings.Values[SET_SCALER]);
     return cursor;
