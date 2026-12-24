@@ -42,6 +42,9 @@
 #define AUDIO_WAVE_WAKE_MS                      5   /* A buffer is ~11.6 ms: wake well inside it */
 #define AUDIO_WAVE_RETRY_MS                     5
 #define AUDIO_WAVE_DIRECT_SOUND_POLL_MS         2
+#define AUDIO_WAVE_PACE_NUMERATOR               3   /* A paced fill comes at least 3/4 of a buffer after the last... */
+#define AUDIO_WAVE_PACE_DENOMINATOR             4
+#define AUDIO_WAVE_PACE_MIN_QUEUED              3u  /* ...unless fewer buffers than this are queued */
 #define AUDIO_WAVE_STOP_TIMEOUT_MS              500
 #define AUDIO_WAVE_MIDI_DEVICES_MAX             16  /* Devices enumerated for a MIDI choice */
 #define AUDIO_MIDI_NAME_CHARS                   31  /* AUDIO_MIDI_NAME_LENGTH less the NUL */
@@ -340,8 +343,28 @@ static INT AudioWaveDirectSoundOpen(PAUDIO_WAVE wave, PCAUDIO_WAVE_FORMAT format
     return 1;
 }
 
+/* #427: TWO BUFFERS FILLED TOGETHER TAKE A WHOLE SOUND BLASTER BLOCK FROM THE GUEST IN ONE STEP. A
+ * buffer is 128 of Doom's 11 kHz samples and a block is 256, and the guest refills by watching its
+ * DMA position move. XP never had two buffers free in one pass; Windows 7, whose cursor moves in
+ * steps, had about six such passes a second, near the rate at which Doom's blocks were played twice.
+ * So a buffer that follows too closely waits, unless what is queued is getting short.
+ */
+static BOOL AudioWaveFillIsEarly(PCAUDIO_WAVE wave, UINT32 ahead, UINT32 chunk, LONGLONG lastFill)
+{
+    LARGE_INTEGER now;
+    LARGE_INTEGER frequency;
+
+    if (!wave->IsCursorCoarse || ahead < AUDIO_WAVE_PACE_MIN_QUEUED * chunk || !QueryPerformanceFrequency(&frequency))
+        return FALSE;
+
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart - lastFill) * AUDIO_WAVE_PACE_DENOMINATOR * (LONGLONG)wave->SampleHz
+        < (LONGLONG)wave->FrameCount * AUDIO_WAVE_PACE_NUMERATOR * frequency.QuadPart;
+}
+
 static DWORD WINAPI AudioWaveDirectSoundThread(LPVOID parameter)
 {
+    LARGE_INTEGER lastFill = { { 0, 0 } };
     PAUDIO_WAVE wave = (PAUDIO_WAVE)parameter;
     LPDIRECTSOUNDBUFFER buffer = (LPDIRECTSOUNDBUFFER)wave->DirectSoundBuffer;
     UINT32 chunk = wave->FrameCount * AUDIO_STEREO_CHANNELS * (UINT32)sizeof(INT16);
@@ -355,6 +378,7 @@ static DWORD WINAPI AudioWaveDirectSoundThread(LPVOID parameter)
         DWORD writeCursor = 0;
         UINT32 ahead;
         UINT32 space;
+        UINT32 lead;
 
         if (FAILED(IDirectSoundBuffer_GetCurrentPosition(buffer, &playCursor, &writeCursor)))
         {
@@ -374,6 +398,14 @@ static DWORD WINAPI AudioWaveDirectSoundThread(LPVOID parameter)
         if (ahead < chunk)
             ++wave->Starved;                            /* the cursor caught up with us */
 
+        lead = (writeCursor + wave->DirectSoundBytes - playCursor) % wave->DirectSoundBytes;
+
+        if (lead > wave->DirectSoundLeadMax)
+            wave->DirectSoundLeadMax = lead;
+
+        if (ahead < lead)
+            ++wave->DirectSoundLate;
+
         {   UINT32 queuedBuffers = ahead / chunk, handedBack = wave->BufferCount - (queuedBuffers < wave->BufferCount ? queuedBuffers : wave->BufferCount);
 
             if (handedBack > wave->DrainMax)
@@ -387,6 +419,11 @@ static DWORD WINAPI AudioWaveDirectSoundThread(LPVOID parameter)
             PVOID part2;
             DWORD length1;
             DWORD length2;
+
+            if (AudioWaveFillIsEarly(wave, ahead, chunk, lastFill.QuadPart))
+                break;
+
+            QueryPerformanceCounter(&lastFill);
             wave->Fill(wave->Context, wave->Buffers[0], wave->FrameCount);
             AudioWaveFeed(wave->Buffers[0], wave->FrameCount * AUDIO_STEREO_CHANNELS);
 
@@ -404,6 +441,7 @@ static DWORD WINAPI AudioWaveDirectSoundThread(LPVOID parameter)
 
             wave->DirectSoundWritePosition = (wave->DirectSoundWritePosition + chunk) % wave->DirectSoundBytes;
             space -= chunk;
+            ahead += chunk;
         }
 
         Sleep(AUDIO_WAVE_DIRECT_SOUND_POLL_MS);
@@ -522,6 +560,7 @@ INT AudioWaveStart(PAUDIO_WAVE wave, UINT32 sampleHz, PAUDIO_WAVE_FILL_ROUTINE f
     UINT32 wantBuffers = wave->BufferCount;
     UINT32 wantFrames = wave->FrameCount;
     INT wantsDirectSound = wave->WantsDirectSound;                  /* #234: preserved like the lead */
+    INT isCursorCoarse = wave->IsCursorCoarse;                      /* #427: ditto */
     INT isForcedSilent = wave->IsForcedSilent;  /* #132: ditto -- the test machine caught it wiped */
     INT midiChoice = wave->MidiChoice;          /* #136: ditto */
 
@@ -548,6 +587,7 @@ INT AudioWaveStart(PAUDIO_WAVE wave, UINT32 sampleHz, PAUDIO_WAVE_FILL_ROUTINE f
 
     wave->BufferCount   = wantBuffers;
     wave->FrameCount = wantFrames;
+    wave->IsCursorCoarse = isCursorCoarse;
     wave->WantsDirectSound = wantsDirectSound;
     wave->IsForcedSilent = isForcedSilent;
     wave->MidiChoice = midiChoice;

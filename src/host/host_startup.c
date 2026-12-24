@@ -3320,6 +3320,7 @@ PSTR StartupStartServices(PSTR cursor)
      * on -- audible as a pitch error, not as an error message.
      */
     g_Wave.WantsDirectSound = (g_Settings.Values[SET_AUDIOAPI] == 1);          /* #234 */
+    g_Wave.IsCursorCoarse = VdmHostIsNt61OrLater();                            /* #427: measured on Windows 7 */
     g_Wave.IsForcedSilent = g_Safe.AudioOut;                 /* s90 #132: SAFE MODE */
     g_Wave.MidiChoice = (INT)(g_Settings.Values[SET_MIDI] < MIDI_ROUTE_COUNT ? g_Settings.Values[SET_MIDI] : 0);  /* #136 */
     /* #155: BUILT-IN GS -- the hosted synth, started when a guest enters MPU UART mode.

@@ -1062,6 +1062,8 @@ static PSTR ReportDmaAndSoundBlaster(PSTR cursor)
      */
     cursor = LogPut(cursor, " QUEUE: starved="); cursor = LogHex(cursor, g_Wave.Starved);
     cursor = LogPut(cursor, " drain_max=");      cursor = LogHex(cursor, g_Wave.DrainMax);
+    cursor = LogPut(cursor, " ds_lead_max=");    cursor = LogDecimal(cursor, g_Wave.DirectSoundLeadMax);
+    cursor = LogPut(cursor, " ds_late=");        cursor = LogDecimal(cursor, g_Wave.DirectSoundLate);
     cursor = LogPut(cursor, " wr_fail=");        cursor = LogHex(cursor, g_Wave.Underruns);
     cursor = LogPut(cursor, " drain_hist=");
     { UINT32 bufferIndex;

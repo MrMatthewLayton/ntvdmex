@@ -124,6 +124,10 @@ typedef struct _AUDIO_WAVE
      * which one actually opened -- DirectSound falls back to WinMM if it will not.
      */
     INT       WantsDirectSound;
+    /* #427: this Windows moves the play cursor in steps, so two buffers can come free at once: space
+     * the fills out (AudioWaveFillIsEarly). Set and preserved as WantsDirectSound is.
+     */
+    INT       IsCursorCoarse;
     INT       IsUsingDirectSound;
     /* IDirectSound, IDirectSoundBuffer */
     PVOID DirectSound;
@@ -131,6 +135,11 @@ typedef struct _AUDIO_WAVE
     /* ring size, next byte we write */
     UINT32 DirectSoundBytes;
     UINT32 DirectSoundWritePosition;
+    /* How far past the play cursor the device has already taken (its write cursor), at worst, and the
+     * passes that found our data ending inside that: written too late to be heard whole.
+     */
+    UINT32 DirectSoundLeadMax;
+    UINT32 DirectSoundLate;
     /* #136: Settings > Audio > MIDI (MIDI_ROUTE_*, midi_route.h). Set by the caller
      * BEFORE AudioWaveStart and preserved across its zeroing, like WantsDirectSound. 0 = Host
      * GM = device 0 without enumerating, which is every build so far. The rest is what
