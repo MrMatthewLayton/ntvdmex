@@ -17,6 +17,7 @@
 
 extern UINT32 g_TypematicSent;
 extern UINT32 g_TypematicOsRepeats;
+extern UINT32 g_TypematicHeldBack;
 extern LONG g_JoystickThreadStarted;
 
 VOID KeyLatencyPop(VOID);
@@ -31,6 +32,6 @@ VOID JoystickPollEnsure(VOID);
 VOID KeyMessageNote(VOID);
 VOID KeyPushMake(LPARAM lParam);
 VOID KeyPushBreak(LPARAM lParam);
-VOID HostReleaseModifiers(VOID);
+VOID HostReleaseKeys(VOID);
 
 #endif

@@ -1198,6 +1198,12 @@ static VOID HostPitDeliver(VOID)
         return;
     }
 
+    /* The keyboard's next byte, as soon as it is due. The other two callers come round only when the
+     * guest traps or the window's timer fires (15.6 ms), and an arrow is two bytes.
+     */
+    if (!g_DpmiPm)
+        VddInputPoll(&g_Input);
+
     if (g_Irq0Pending > 0 && g_QiSuspended && (!g_DpmiPm || !g_AsyncTriedThisSync))
     {
             g_AsyncTriedThisSync = 1;
@@ -1279,6 +1285,18 @@ static VOID HostPitDeliver(VOID)
                 }
             } }
         }
+    /* A KEY DOES NOT HAVE TO WAIT FOR A TICK TO SHARE. (#428) The retry above lives inside the
+     * timer's turn, which suited Skyroads' 180 Hz. At the BIOS's 18.2 Hz it was the only thing that
+     * ever offered a key to a guest that does not trap: QuickBASIC's editor, with Down held, took
+     * bytes more slowly than the key made them, and 164 of 173 arrived over 64 ms late, the worst
+     * 4.6 s. With no tick waiting the turn costs the clock nothing.
+     */
+    else if (g_KeyIrqRetry && g_Irq1Pending > 0 && g_QiSuspended && !g_DpmiPm
+             && VddPicCanDeliver(&g_Pic, PIC_IRQ_KEYBOARD) && AsyncInjectIrq(PIC_IRQ_KEYBOARD))
+    {
+        InterlockedDecrement(&g_Irq1Pending);
+        ++g_Irq1AsyncRetry;
+    }
 
     /* A DEVICE IRQ GETS EXACTLY ONE ASYNCHRONOUS ATTEMPT, AT THE INSTANT IT IS
      * RAISED -- AND THAT IS NOT ENOUGH FOR A ONE-SHOT INTERRUPT. --------------------
